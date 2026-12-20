@@ -191,10 +191,8 @@ function normSummary(x: unknown, regionId: string, year: number): RegionSummary 
       legacy: scoreOrNaN(hs?.legacy ?? x.humanScoreLegacy),
       harmonized: scoreOrNaN(hs?.harmonized ?? x.humanScoreHarmonized),
     },
-    // totalFires must count fire records; while the backend still sends the detection sum (= firesHarmonized),
-    // leave it out rather than show a misleading "X of Y fires"
-    humanStats: humanStats(x.humanScoreLow, x.humanScoreHigh, x.confidence, x.scoredFires,
-      num(x.totalFires, NaN) === num(x.firesHarmonized, NaN) ? null : x.totalFires),
+    // totalFires counts fire records (backend fix); "based on scoredFires of totalFires"
+    humanStats: humanStats(x.humanScoreLow, x.humanScoreHigh, x.confidence, x.scoredFires, x.totalFires),
     // the team backend counts EXTRACT(dow) 0..6 = Sun..Sat; our charts are Monday-first
     weekdayCounts: weekday.length === 7 ? (x.weekdayStart === 'monday' ? weekday : [...weekday.slice(1), weekday[0]]) : [0, 0, 0, 0, 0, 0, 0],
     trend,
