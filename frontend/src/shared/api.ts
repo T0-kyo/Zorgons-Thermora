@@ -18,7 +18,7 @@ import { useDataStatus } from './dataStatus'
 import { useApp } from './store'
 export { searchPlaces, placeFromPoint, regionAt } from './places'
 
-const DEFAULT_API = 'https://zorgons-thermora-776b3.containers.snapdeploy.app'
+const DEFAULT_API = 'https://thermora-api-2026.victoriousflower-187a4def.belgiumcentral.azurecontainerapps.io'
 const ENV = (import.meta.env.VITE_API_URL as string | undefined)?.trim()
 const API = (ENV || DEFAULT_API).replace(/\/+$/, '')
 /** data endpoints live under /api on the team backend (ASP.NET [Route("api")]); /health is at the root */
