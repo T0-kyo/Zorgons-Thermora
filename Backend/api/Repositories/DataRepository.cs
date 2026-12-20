@@ -280,57 +280,44 @@ public class DuckDbRepository : IDataRepository
         return result ?? new RegionSummaryDto(0, 0, 0, new double[7], null, null, null, null, new ConfidenceCountDto(0, 0, 0), 0, 0, null);
     }
 
-    /// <summary>WITH e, s, f (see class comment). Everything that varies is in scope.Where / scope.Params.</summary>
-    private static string With(Scope scope, bool science)
+    /// <summary>
+    /// Pick the clean source file for this request:
+    ///   - one country  → clean/countries/{Id}.parquet (already deduped within that country + scores joined)
+    ///   - many/all     → clean/fires_global (deduped across all countries + scores joined, partitioned by year)
+    /// </summary>
+    private string CleanSource(Scope scope)
     {
-        var files = CountryCatalog.FileList(scope.Countries.Select(c => c.Path));
-        var sb = new System.Text.StringBuilder();
-        sb.Append($@"
-            WITH e AS (
-                SELECT fire_id,
-                       any_value(latitude) AS latitude, any_value(longitude) AS longitude, min(date) AS date,
-                       bool_or(modis_detections > 0) AS modis,
-                       arg_max(region, n_detections) AS region
-                FROM (SELECT fire_id, latitude, longitude, date, modis_detections, n_detections,
-                             regexp_extract(filename, '([^/\\]+)\.parquet$', 1) AS region
-                      FROM read_parquet({files}, union_by_name = true, filename = true)
-                      WHERE {VegetationFilter(scope.Countries)} {scope.Where})
-                GROUP BY fire_id
-            )");
-        if (!science) return sb.ToString();
-
-        var scored = scope.Countries.Where(scope.Snap.HasScores).ToList();
-        // read_parquet(union_by_name) has a column when at least one of the files has it
-        var sch = new ScienceSchema(scored.Any(c => c.Science!.HasCiLower), scored.Any(c => c.Science!.HasCiUpper),
-                                    scored.Any(c => c.Science!.HasConfidence));
-        if (scored.Count == 0)
+        if (scope.Countries.Count == 1)
         {
-            sb.Append(@",
-            s AS (SELECT NULL::VARCHAR AS fire_id, NULL::DOUBLE AS score, NULL::DOUBLE AS lo, NULL::DOUBLE AS hi, NULL::VARCHAR AS conf WHERE false)");
+            var id = scope.Countries[0].Id;
+            return $"read_parquet({DuckDbService.Lit(_db.PathOf($"clean/countries/{id}.parquet"))})";
         }
-        else
-        {
-            sb.Append($@",
-            s AS (
-                SELECT fire_id, avg(human_association_score) AS score,
-                       {(sch.HasCiLower ? "avg(ci_lower)" : "NULL::DOUBLE")} AS lo,
-                       {(sch.HasCiUpper ? "avg(ci_upper)" : "NULL::DOUBLE")} AS hi,
-                       {(sch.HasConfidence ? "mode(confidence_level)" : "NULL::VARCHAR")} AS conf
-                FROM read_parquet({CountryCatalog.FileList(scored.Select(c => c.SciencePath!))}, union_by_name = true)
-                WHERE fire_id IN (SELECT fire_id FROM e)
-                GROUP BY fire_id
-            )");
-        }
-        sb.Append(@",
-            f AS (SELECT e.*, s.score, s.lo, s.hi, s.conf FROM e LEFT JOIN s USING (fire_id))");
-        return sb.ToString();
+        return $"read_parquet({DuckDbService.Lit(_db.PathOf("clean/fires_global"))})";
     }
 
-    /// <summary>fire_type 0 = vegetation. A file uploaded without fire_type keeps all its fires (NULL after union_by_name).</summary>
-    private static string VegetationFilter(IReadOnlyList<CountryInfo> countries) =>
-        countries.All(c => c.HasFireType) ? "fire_type = 0"
-        : countries.Any(c => c.HasFireType) ? "coalesce(fire_type, 0) = 0"
-        : "true";
+    /// <summary>
+    /// CTE the rest of the query expects: `f` when the caller asked for science columns,
+    /// otherwise `e`. Both read from the clean Parquet (dedup + score join are already done).
+    /// </summary>
+    private string With(Scope scope, bool science)
+    {
+        var source = CleanSource(scope);
+        if (science)
+        {
+            return $@"
+                WITH f AS (
+                    SELECT fire_id, latitude, longitude, date, modis, region, score, lo, hi, conf
+                    FROM {source}
+                    WHERE true {scope.Where}
+                )";
+        }
+        return $@"
+            WITH e AS (
+                SELECT fire_id, latitude, longitude, date, modis, region
+                FROM {source}
+                WHERE true {scope.Where}
+            )";
+    }
 
     private async Task QueryAsync(string sql, IReadOnlyList<object> parameters, Action<DbDataReader> row)
     {
