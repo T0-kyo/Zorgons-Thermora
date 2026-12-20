@@ -52,14 +52,14 @@ Data engineering: fuse detections into fire records per ~0.01 degree pixel, date
 Data science: human-association score, 95% interval, confidence per fire
         |                                   -> countries/<Country>_human_likelihood.parquet
         |                                   -> Vegetation_Fire_Trend_Analysis_2018_2024.parquet
-Hugging Face dataset: dabroot/thermora-fires
+Cloud storage: the Parquet files above
         |
 Backend (ASP.NET Core + DuckDB): reads the Parquet files over HTTPS, joins scores to fires by fire_id,
         |                        aggregates per country, grid cell, place, year and day, caches results
 Frontend (React + three.js): globe, panels and charts, deployed as a static site
 ```
 
-There is no database server. DuckDB reads the Parquet files directly from Hugging Face using HTTP range requests.
+There is no database server. DuckDB reads the Parquet files directly from cloud storage using HTTP range requests, reading only the parts of each file a query needs. The same code can also read the files from a local folder.
 
 ## Data
 
@@ -81,7 +81,11 @@ There is no database server. DuckDB reads the Parquet files directly from Huggin
 
 **Trend analysis** (`Vegetation_Fire_Trend_Analysis_2018_2024.parquet`): yearly vegetation fire counts per country for 2018 to 2024 with Sen's slope, trend direction, significance and p-value.
 
-Coverage as served on 20 December 2026: 37 countries, 8 of them with human scores, full years 2001 to 2024, about 114.6 million fire observations.
+Coverage as served on 20 December 2026: full years 2001 to 2024, about 114.6 million fire observations, for 37 countries:
+
+Angola, China, Croatia, Cuba, Egypt, France, Germany, Greece, Hungary, India, Indonesia, Iran, Iraq, Italy, Japan, Kenya, Kuwait, Libya, Madagascar, Malawi, Malaysia, Maldives, Mali, Mexico, Mozambique, Oman, South Africa, South Sudan, Spain, Sudan, Thailand, Togo, United Arab Emirates, United Kingdom, United States, Yemen, Zambia.
+
+The human-score analysis and the trend analysis exist for 8 of them: Angola, China, Egypt, Greece, Oman, United Kingdom, United States and Yemen. The other 29 have fire counts and the MODIS/VIIRS comparison only.
 
 ### Definitions used in the API
 
@@ -108,15 +112,35 @@ Base path `/api`, JSON in camelCase. `GET /health` (no prefix) returns `{"status
 
 Country ids are the file names (`United_States`); the API also accepts `united states` and ISO3 codes (`USA`). An unknown country returns 404; a bad year, date or radius returns 400.
 
+## Getting the data
+
+The dataset is not stored in this repository. To run the backend you need the Parquet files, laid out like this:
+
+```
+<data location>/
+  countries/
+    <Country>.parquet                      fire records, one file per country (required)
+    <Country>_human_likelihood.parquet     human scores (only for scored countries)
+    _manifest.json                         list of country ids (needed when the files are served over HTTPS)
+  Vegetation_Fire_Trend_Analysis_2018_2024.parquet
+```
+
+`<Country>` is the country id with underscores for spaces, for example `United_States`. Ask the data team for access to the files, then either:
+
+- copy them to a local folder and set `DataSettings__BaseUrl` to that folder, or
+- serve them over HTTPS (for example from cloud storage) and set `DataSettings__BaseUrl` to that address.
+
+The backend reads each country file's footer at start-up to learn its columns, date range and area, so a file that is missing or lacks the required columns (`fire_id`, `latitude`, `longitude`, `date`, `modis_detections`, `n_detections`) is left out and listed in `GET /api/meta` under `skippedFiles`.
+
 ## Running locally
 
 ### Backend
 
-Requires the .NET 10 SDK.
+Requires the .NET 10 SDK and the data (see above).
 
 ```bash
 cd Backend/api
-dotnet run            # http://localhost:5042, Swagger at /swagger
+DataSettings__BaseUrl=/path/to/data dotnet run    # http://localhost:5042, Swagger at /swagger
 ```
 
 With Docker:
@@ -124,10 +148,11 @@ With Docker:
 ```bash
 cd Backend/api
 docker build -t thermora-api .
-docker run -p 8080:8080 -e ASPNETCORE_HTTP_PORTS=8080 thermora-api
+docker run -p 8080:8080 -e ASPNETCORE_HTTP_PORTS=8080 \
+  -e DataSettings__BaseUrl=https://<your data location> thermora-api
 ```
 
-The first queries after start-up read file footers from Hugging Face and are slower; later answers come from the cache.
+The first queries after start-up read file footers from the data location and are slower; later answers come from the cache.
 
 ### Frontend
 
@@ -174,8 +199,8 @@ Every setting can also be set as an environment variable, for example `DataSetti
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `BaseUrl` | Hugging Face `dabroot/thermora-fires` | Where the Parquet files are read from (a URL or a local folder) |
-| `HfToken` | none | Optional Hugging Face token for higher rate limits |
+| `BaseUrl` | see note below | Where the Parquet files are read from: an HTTPS address or a local folder. Required. |
+| `HfToken` | none | Only used when `BaseUrl` is a Hugging Face address |
 | `TrendFile` | `Vegetation_Fire_Trend_Analysis_2018_2024.parquet` | Trend analysis file |
 | `MemoryLimit` | `1GB` | DuckDB memory limit; about 60% of the server's RAM is a good value |
 | `Threads` | 4 | DuckDB threads |
@@ -186,6 +211,8 @@ Every setting can also be set as an environment variable, for example `DataSetti
 | `CellLimit`, `CellsPerCountry` | 3000, 40 | Grid cell limits for `/api/cells` |
 | `ProgressBaselineStart`, `ProgressWindowYears` | 2018, 3 | Windows compared by `/api/progress` |
 | `PrecomputeCountryStats` | true | Compute the all-years country stats in the background |
+
+The `BaseUrl` value committed in `appsettings.json` is a Hugging Face address used during development. The deployed backend reads from cloud storage instead, set through `DataSettings__BaseUrl` in the deployment's environment. Set your own location the same way.
 
 ### Frontend
 
@@ -198,15 +225,16 @@ Every setting can also be set as an environment variable, for example `DataSetti
 
 No code change or restart is needed:
 
-1. Upload `countries/<Name>.parquet` to the Hugging Face dataset, and `countries/<Name>_human_likelihood.parquet` if the country is scored. `<Name>` becomes the id, for example `South_Africa`.
-2. The backend picks it up within `CatalogRefreshSeconds`, or at once after `POST /api/catalog/refresh`.
-3. A file that cannot be read, or lacks the required columns, is skipped and listed in `GET /api/meta` under `skippedFiles`.
+1. Add `countries/<Name>.parquet` to the data location, and `countries/<Name>_human_likelihood.parquet` if the country is scored. `<Name>` becomes the id, for example `South_Africa`.
+2. When the files are served over HTTPS (cloud storage), also add the id to `countries/_manifest.json`, which is how the backend finds countries there. In a local folder the files are found by listing the folder.
+3. The backend picks the country up within `CatalogRefreshSeconds`, or at once after `POST /api/catalog/refresh`.
+4. A file that cannot be read, or lacks the required columns, is skipped and listed in `GET /api/meta` under `skippedFiles`.
 
 The frontend loads the country list when the page opens, so the new country appears on the next page load.
 
 ## Deployment
 
-- **Backend**: Docker image on Azure Container Apps (`thermora-api-2026`, Belgium Central). The image bundles DuckDB's `httpfs` extension so a cold start does not download it.
+- **Backend**: Docker image on Azure Container Apps (`thermora-api-2026`, Belgium Central), reading the data from cloud storage set in `DataSettings__BaseUrl`. The image bundles DuckDB's `httpfs` extension so a cold start does not download it.
 - **Frontend**: static build on Vercel. Root directory `frontend`; build settings come from `frontend/vercel.json`. Set `VITE_API_URL` there to point at a different backend.
 
 ## Performance
@@ -231,7 +259,8 @@ Loading a year that nobody has requested yet (all-country cells, the global summ
 
 ## Known limitations
 
-- Human scores exist for 8 of the 37 countries.
+- The project covers 37 countries, not the whole world. Places outside them have no data.
+- Only 8 of the 37 countries have the human-score and trend analyses (Angola, China, Egypt, Greece, Oman, United Kingdom, United States, Yemen). For the other 29 the app shows fire counts and the MODIS/VIIRS comparison, and "no score" where a human score would be.
 - The score range shown for an area is the average of per-fire intervals, not a formal interval for the area's average.
 - A place search that nobody has made before can take around 20 seconds.
 - JSON responses are not compressed; the all-country cell grid is about 0.5 MB.
